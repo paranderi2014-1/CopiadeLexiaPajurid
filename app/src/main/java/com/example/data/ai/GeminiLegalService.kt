@@ -1,14 +1,28 @@
 package com.example.data.ai
 
+import android.util.Log
 import com.example.data.model.LegalMessage
 import com.example.data.model.UserProfile
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 data class ExtractedNoteMetadata(
@@ -18,6 +32,28 @@ data class ExtractedNoteMetadata(
 )
 
 class GeminiLegalService {
+
+    private companion object {
+        const val TAG = "GeminiLegalService"
+        const val PRIMARY_MODEL = "gemini-4-hydrogen"
+        const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        const val PRIMARY_TIMEOUT_MS = 24_000L
+        const val FALLBACK_TIMEOUT_MS = 34_000L
+
+        val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+        val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+        val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+            "unavailable",
+            "overloaded",
+            "high demand",
+            "resource exhausted",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "deadline exceeded"
+        )
+    }
 
     private val paraguayanLegalSystemInstruction = content {
         text(
@@ -36,42 +72,147 @@ class GeminiLegalService {
         )
     }
 
-    private val chatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            systemInstruction = paraguayanLegalSystemInstruction
+    private val quickPortalInstruction = content {
+        text(
+            "Eres la Barra Rápida IA de LexIA Paraguay. Responde en español en 1 a 3 párrafos breves y prácticos sobre leyes del Paraguay (BACN) o trámites del Poder Judicial y la CSJ. Sé exacto y no inventes normas."
         )
+    }
+
+    private val noteSchema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(description = "Título jurídico breve y descriptivo en español (máximo 80 caracteres)."),
+            "category" to Schema.enumeration(
+                values = listOf("Constitucional", "Civil", "Laboral", "Penal", "BACN", "CSJ / PJ", "Consulta IA"),
+                description = "Materia jurídica principal."
+            ),
+            "summary" to Schema.string(description = "Resumen estructurado y limpio para guardar como nota jurídica.")
+        )
+    )
+
+    private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = paraguayanLegalSystemInstruction,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            }
+        )
+
+    private val chatPrimaryModel by lazy {
+        createChatModel(PRIMARY_MODEL, ThinkingLevel.LOW)
+    }
+
+    private val chatFallbackModel by lazy {
+        createChatModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL)
     }
 
     private val quickPortalModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            systemInstruction = content {
-                text(
-                    "Eres la Barra Rápida IA de LexIA Paraguay. Responde en español en 1 a 3 párrafos breves y prácticos sobre leyes del Paraguay (BACN) o trámites del Poder Judicial y la CSJ. Sé exacto y no inventes normas."
-                )
+            modelName = FALLBACK_MODEL,
+            systemInstruction = quickPortalInstruction,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             }
         )
     }
 
-    private val noteStructurerModel by lazy {
-        val noteSchema = Schema.obj(
-            properties = mapOf(
-                "title" to Schema.string(description = "Título jurídico breve y descriptivo en español (máximo 80 caracteres)."),
-                "category" to Schema.enumeration(
-                    values = listOf("Constitucional", "Civil", "Laboral", "Penal", "BACN", "CSJ / PJ", "Consulta IA"),
-                    description = "Materia jurídica principal."
-                ),
-                "summary" to Schema.string(description = "Resumen estructurado y limpio para guardar como nota jurídica.")
-            )
-        )
+    private fun createNoteStructurerModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = noteSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
             }
         )
+
+    private val noteStructurerPrimaryModel by lazy {
+        createNoteStructurerModel(PRIMARY_MODEL, ThinkingLevel.LOW)
+    }
+
+    private val noteStructurerFallbackModel by lazy {
+        createNoteStructurerModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL)
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    private fun streamWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        flowFactory: (GenerativeModel) -> Flow<String>
+    ): Flow<String> = flow {
+        var emittedAny = false
+        try {
+            withTimeout(PRIMARY_TIMEOUT_MS) {
+                flowFactory(primary).collect { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        emittedAny = true
+                        emit(chunk)
+                    }
+                }
+            }
+            return@flow
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (emittedAny) throw e
+            Log.w(TAG, "Primary stream timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (emittedAny || !isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary stream hit transient error; falling back", e)
+        }
+
+        withTimeout(FALLBACK_TIMEOUT_MS) {
+            flowFactory(fallback).collect { chunk ->
+                if (chunk.isNotEmpty()) {
+                    emit(chunk)
+                }
+            }
+        }
     }
 
     fun streamChatReply(
@@ -97,11 +238,10 @@ class GeminiLegalService {
             normalized.removeAt(normalized.lastIndex)
         }
 
-        val sdkHistory = normalized.map { msg ->
+        val sdkHistory: List<Content> = normalized.map { msg ->
             content(msg.role) { text(msg.content) }
         }
 
-        val chat = chatModel.startChat(history = sdkHistory)
         val profileInstruction = if (userProfile == UserProfile.ABOGADO) {
             "[Perfil activo: Perfil Abogado — utiliza redacción técnico-procesal paraguaya, cita artículos específicos y criterios jurisprudenciales aplicables]"
         } else {
@@ -121,8 +261,11 @@ class GeminiLegalService {
             append(userPrompt)
         }
 
-        return chat.sendMessageStream(enrichedPrompt)
-            .map { chunk -> chunk.text.orEmpty() }
+        return streamWithFallback(chatPrimaryModel, chatFallbackModel) { model ->
+            model.startChat(history = sdkHistory)
+                .sendMessageStream(enrichedPrompt)
+                .map { chunk -> chunk.text.orEmpty() }
+        }
     }
 
     fun streamQuickPortalQuery(
@@ -159,8 +302,16 @@ class GeminiLegalService {
             $rawContent
         """.trimIndent()
 
-        val response = noteStructurerModel.generateContent(prompt)
-        val jsonText = response.text ?: throw IllegalStateException("El modelo devolvió una respuesta vacía.")
+        val jsonText = runWithFallback(noteStructurerPrimaryModel, noteStructurerFallbackModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("El modelo devolvió una respuesta vacía.")
+        }
         val json = JSONObject(jsonText)
         val title = json.optString("title", "Nota jurídica").take(160)
         val category = json.optString("category", "Consulta IA").take(60)
@@ -204,8 +355,10 @@ class GeminiLegalService {
             Explica brevemente qué normativa o trámite oficial paraguayo suele consultarse en "$pageUrl" y qué pasos seguir para extraer un artículo específico allí.
             """.trimIndent()
         }
-        return chatModel.generateContentStream(prompt)
-            .map { chunk -> chunk.text.orEmpty() }
+        return streamWithFallback(chatPrimaryModel, chatFallbackModel) { model ->
+            model.generateContentStream(prompt)
+                .map { chunk -> chunk.text.orEmpty() }
+        }
     }
 
     fun streamGuestInitialQuery(question: String): Flow<String> {

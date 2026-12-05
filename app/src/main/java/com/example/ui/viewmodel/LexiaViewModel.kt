@@ -78,7 +78,7 @@ class LexiaViewModel(
         const val TAG = "LexiaVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
         const val AI_TIMEOUT_MILLIS = 60_000L
-        const val NOTE_AI_TIMEOUT_MILLIS = 30_000L
+        const val NOTE_AI_TIMEOUT_MILLIS = 60_000L
     }
 
     private val _selectedTab = MutableStateFlow(AppTab.INICIO)
@@ -352,6 +352,8 @@ class LexiaViewModel(
         _lawSearchResults.value = repository.getAllLaws()
         viewModelScope.launch {
             repository.seedInitialWorkspaceIfNeeded(currentUserId)
+        }
+        viewModelScope.launch {
             repository.syncUserAccountOnSignIn(
                 userId = currentUserId,
                 email = currentUserEmail,

@@ -25,10 +25,14 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
@@ -78,12 +82,19 @@ class LegalDataRepository(
         return try {
             val uid = requireAuthorizedUid(userId)
             if (conversationId.isBlank()) return emptyList()
-            val snapshot = db.collection("users").document(uid)
+            val query = db.collection("users").document(uid)
                 .collection("conversations").document(conversationId)
                 .collection("messages")
                 .orderBy("createdAt", Query.Direction.ASCENDING)
-                .get()
-                .await()
+            val snapshot = try {
+                query.get().await()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    query.get(Source.CACHE).await()
+                } else {
+                    throw e
+                }
+            }
             snapshot.toObjects(
                 LegalMessage::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -465,7 +476,11 @@ class LegalDataRepository(
             val uid = requireAuthorizedUid(userId)
             val settingRef = db.collection("users").document(uid)
                 .collection("settings").document("workspace")
-            val snap = settingRef.get().await()
+            // Observe via snapshots(MetadataChanges.INCLUDE) instead of one-shot get().await()
+            // so offline startups resolve immediately from cache if present or suspend cleanly
+            // without throwing "Failed to get document because the client is offline."
+            val snap = settingRef.snapshots(MetadataChanges.INCLUDE)
+                .first { it.exists() || !it.metadata.isFromCache }
             if (snap.exists()) return
 
             val batch = db.batch()
@@ -529,7 +544,10 @@ class LegalDataRepository(
 
             batch.commit().await()
         } catch (e: CancellationException) {
-            throw e
+            val firestoreError = generateSequence(e as Throwable) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull() ?: throw e
+            handleFirestoreError(firestoreError, OperationType.WRITE, settingPath)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, settingPath)
         }
@@ -806,7 +824,8 @@ class LegalDataRepository(
         try {
             val uid = requireAuthorizedUid(userId)
             val docRef = db.collection("userAccounts").document(uid)
-            val snap = docRef.get().await()
+            val snap = docRef.snapshots(MetadataChanges.INCLUDE)
+                .first { it.exists() || !it.metadata.isFromCache }
             val safeEmail = email.trim().take(200)
             val safeName = displayName.trim().ifBlank {
                 if (isVerifiedAdmin) AdminConfig.ADMIN_NAME else "Profesional"
@@ -826,6 +845,19 @@ class LegalDataRepository(
                     )
                 ).await()
             } else {
+                val existingName = snap.getString("displayName")
+                val existingEmail = snap.getString("email")
+                val existingRole = snap.getString("role")
+                val existingActive = snap.getBoolean("active")
+                val needsUpdate = if (isVerifiedAdmin) {
+                    existingName != safeName ||
+                        existingRole != AppRole.ADMIN.name ||
+                        existingActive != true
+                } else {
+                    existingName != safeName || existingEmail != safeEmail
+                }
+                if (!needsUpdate) return
+
                 val updates = if (isVerifiedAdmin) {
                     mapOf(
                         "displayName" to safeName,
@@ -843,7 +875,10 @@ class LegalDataRepository(
                 docRef.update(updates).await()
             }
         } catch (e: CancellationException) {
-            throw e
+            val firestoreError = generateSequence(e as Throwable) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull() ?: throw e
+            handleFirestoreError(firestoreError, OperationType.WRITE, path)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
         }
